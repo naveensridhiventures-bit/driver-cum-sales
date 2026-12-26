@@ -24,13 +24,33 @@ var TABLES = {
 // All money is stored in PAISE (100 = Rs 1).
 
 // ---------- database: read once, change in memory, write only if the whole request succeeds ----------
-var CACHE, NEW_FILES;
+var CACHE, NEW_FILES, FAST = false;
+// Sheet reading is the slow part, so read-only requests use a short-lived copy. Every save gives the changed table a new version.
+function readValues(name, sheet) {
+  var c = CacheService.getScriptCache(), ver = c.get('v:' + name);
+  if (!ver) { ver = Utilities.getUuid(); c.put('v:' + name, ver, 600); }
+  var key = 'd:' + name + ':' + ver;
+  if (FAST) {
+    var n = Number(c.get(key) || 0), s = '', i = 0;
+    for (; i < n; i++) { var part = c.get(key + ':' + i); if (part === null || part === undefined) break; s += part; }
+    if (n && i === n) return JSON.parse(s);
+  }
+  var values = sheet.getDataRange().getValues(), json = JSON.stringify(values), parts = Math.ceil(json.length / 30000);
+  if (parts <= 20) {
+    try {
+      for (var j = 0; j < parts; j++) c.put(key + ':' + j, json.slice(j * 30000, (j + 1) * 30000), 600);
+      c.put(key, String(parts), 600);
+    } catch (e) {} // a full cache only means a slower read next time
+  }
+  return values;
+}
+function changed(name) { CacheService.getScriptCache().put('v:' + name, Utilities.getUuid(), 600); }
 function book() { return SpreadsheetApp.getActiveSpreadsheet(); }
 function table(name) {
   if (CACHE[name]) return CACHE[name];
   var cols = TABLES[name], sheet = book().getSheetByName(name);
   if (!sheet) throw new Error('Run setup() first');
-  var values = sheet.getDataRange().getValues(), rows = [];
+  var values = readValues(name, sheet), rows = [];
   for (var i = 1; i < values.length; i++) {
     if (values[i][0] === '') continue;
     var o = {};
@@ -63,6 +83,9 @@ function cells(name, row) { return TABLES[name].map(function (c) { var v = row[c
 function commit() {
   Object.keys(CACHE).forEach(function (name) {
     var t = CACHE[name], n = TABLES[name].length, toCells = function (r) { return cells(name, r); };
+    var dirty = t.rewrite || t.changed.length || t.added.length;
+    if (!dirty) return;
+    changed(name);
     // a new sheet has only 1000 rows, so add more before writing past the end
     var short = (t.rewrite ? t.rows.length + 1 : t.sheet.getLastRow() + t.added.length) - t.sheet.getMaxRows();
     if (short > 0) t.sheet.insertRowsAfter(t.sheet.getMaxRows(), short + 500);
@@ -76,6 +99,19 @@ function commit() {
     if (t.added.length) t.sheet.getRange(t.sheet.getLastRow() + 1, 1, t.added.length, n).setValues(t.added.map(toCells));
   });
   SpreadsheetApp.flush();
+  Object.keys(CACHE).forEach(function (name) { var t = CACHE[name]; if (t.rewrite || t.changed.length || t.added.length) changed(name); });
+}
+
+// Everything the screens need, in one answer, so switching tabs needs no waiting
+function bootFor(user) {
+  var me = extend(userOut(user), { business: business(), today: today() }), data = {};
+  var paths = user.role === 'admin' ? ['/admin/dashboard', '/admin/products', '/admin/vehicles', '/admin/loads', '/admin/returns', '/admin/drivers', '/admin/shops', '/admin/visits', '/admin/mismatches', '/admin/cash', '/admin/performance']
+    : user.status === 'approved' ? ['/driver/home'] : [];
+  paths.forEach(function (p) {
+    var r = ROUTES.filter(function (x) { return x.method === 'GET' && x.re.test(p); })[0];
+    data[p] = r.fn({ q: {}, body: {}, user: user });
+  });
+  return { me: me, data: data };
 }
 
 // ---------- values ----------
@@ -223,6 +259,7 @@ route('POST', '/login', 'public', function (c) {
   return extend(userOut(u), { token: token });
 });
 route('POST', '/logout', 'any', function (c) { remove('sessions', function (s) { return s.token === c.token; }); });
+route('GET', '/boot', 'any', function (c) { return bootFor(c.user); });
 route('GET', '/me', 'any', function (c) { return extend(userOut(c.user), { business: business(), today: today() }); });
 route('POST', '/password', 'any', function (c) {
   must(check(String(c.body.old || ''), c.user.pass), 'Old password is wrong');
@@ -503,7 +540,7 @@ function reply(obj) { return ContentService.createTextOutput(JSON.stringify(obj)
 function doGet() { return reply({ status: 200, data: 'Van Sales backend is running' }); }
 function doPost(e) {
   var lock = null;
-  CACHE = {}; NEW_FILES = [];
+  CACHE = {}; NEW_FILES = []; FAST = false;
   try {
     var req = JSON.parse(e.postData.contents), match = null;
     var r = ROUTES.filter(function (x) { return x.method === req.method && x.re.test(req.path); })[0];
@@ -511,6 +548,7 @@ function doPost(e) {
     match = r.re.exec(req.path);
     // Only one change at a time, so two drivers can never take the same stock
     if (r.method === 'POST') { lock = LockService.getScriptLock(); must(lock.tryLock(25000), 'Server is busy. Press save again.', 503); }
+    FAST = r.method === 'GET'; // saves always read the real sheet
     var token = req.token ? sha(String(req.token)) : null, user = null;
     if (r.who !== 'public') {
       var s = token && all('sessions', function (x) { return x.token === token && x.expires > Date.now(); })[0];
@@ -522,7 +560,13 @@ function doPost(e) {
     }
     var out = r.fn({ body: req.body || {}, q: req.q || {}, user: user, token: token, id: Number(match[1]) || undefined, param: match[1] });
     commit();
-    return reply({ status: 200, data: out === undefined ? { ok: true } : out });
+    NEW_FILES = [];
+    var res = { status: 200, data: out === undefined ? { ok: true } : out };
+    if (req.boot && r.method === 'POST' && req.path !== '/logout') {
+      // send fresh screens with the answer: saves a second trip. A problem here must not undo the save.
+      try { FAST = true; CACHE = {}; res.boot = bootFor(find('users', user ? user.id : out.id)); } catch (e) { console.error(e.stack || e); }
+    }
+    return reply(res);
   } catch (err) {
     NEW_FILES.forEach(function (f) { f.setTrashed(true); });
     if (!err.code) console.error(err.stack || err);

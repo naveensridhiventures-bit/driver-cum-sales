@@ -34,7 +34,7 @@ async function driverView() {
 function onboarding() {
   if (ME.status === 'pending') {
     shell([], html`<div class="card"><h1>Waiting for approval</h1><p>Admin is checking your Aadhaar and licence.</p><button class="pri" data-check>Check again</button></div>`);
-    return on($('main'), '[data-check]', () => render());
+    return on($('main'), '[data-check]', () => refresh(true));
   }
   shell([], html`<form class="card" data-docs><h1>Upload your documents</h1>
     ${ME.note && html`<div class="total red">Admin rejected: ${ME.note}</div>`}

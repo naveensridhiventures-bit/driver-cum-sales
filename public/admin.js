@@ -45,7 +45,7 @@ async function stock() {
     ${field('Price in ₹ for one case / packet', 'price', 'type="number" min="0" step="0.01" required', p.price ? p.price / 100 : '')}
     ${p.image && html`<img class="photo" data-f="${p.image}" alt="">`}<label>Product image<input type="file" accept="image/*" data-img></label>
     <label><input type="checkbox" data-active ${p.active === 0 ? '' : new Safe('checked')}>Selling now</label>`,
-    async (v, f) => api('/admin/products' + (p.id ? '/' + p.id : ''), { ...v, active: $('[data-active]', f).checked, image: await photo($('[data-img]', f).files[0]) }));
+    async (v, f) => api('/admin/products' + (p.id ? '/' + p.id : ''), { ...v, active: $('[data-active]', f).checked, image: await photo($('[data-img]', f).files[0], 500) }));
   act('[data-paste]', () => pasteForm(products));
   act('[data-new]', () => edit({}));
   act('[data-edit]', b => edit(products.find(p => p.id == b.dataset.edit)));

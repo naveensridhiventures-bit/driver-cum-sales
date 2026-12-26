@@ -25,28 +25,85 @@ let TOKEN = null;
 try { TOKEN = localStorage.getItem('vs_token'); } catch {}
 function setToken(t) { TOKEN = t; try { t ? localStorage.setItem('vs_token', t) : localStorage.removeItem('vs_token'); } catch {} }
 
+// Screen data is kept in memory, so changing tabs is instant. GEN stops an old answer replacing a newer one.
+const DATA = new Map();
+let GEN = 0, LOADED = 0, BUSY = 0;
+const busy = d => { BUSY += d; document.documentElement.classList.toggle('busy', BUSY > 0); };
+
+function absorb(boot) {
+  DATA.clear();
+  DATA.set('/me', boot.me);
+  const range = `?from=${boot.me.today}&to=${boot.me.today}`;
+  for (const [path, value] of Object.entries(boot.data)) DATA.set(/visits|performance/.test(path) ? path + range : path, value);
+  ME = boot.me; LOADED = Date.now();
+}
+
 // All requests go to the Google Apps Script web app. "text/plain" avoids a browser pre-check that Apps Script cannot answer.
-async function api(url, body) {
+async function send(url, body, quiet) {
   if (!API_URL.startsWith('http')) throw new Error('Backend link is missing. Put your Apps Script URL in public/config.js');
-  const [path, query] = url.split('?');
+  const [path, query] = url.split('?'), post = body !== undefined;
   let out;
+  if (!quiet) busy(1);
   try {
-    const res = await fetch(API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ path, method: body === undefined ? 'GET' : 'POST', body, q: Object.fromEntries(new URLSearchParams(query)), token: TOKEN }) });
+    const res = await fetch(API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, signal: AbortSignal.timeout ? AbortSignal.timeout(90000) : undefined,
+      body: JSON.stringify({ path, method: post ? 'POST' : 'GET', body, boot: post, q: Object.fromEntries(new URLSearchParams(query)), token: TOKEN }) });
     out = await res.json();
   } catch { throw new Error('Cannot reach the server. Check the network and try again.'); }
-  if (out.status === 401 && path !== '/login') { setToken(null); showLogin(); }
+  finally { if (!quiet) busy(-1); }
+  if (out.status === 401 && path !== '/login') { setToken(null); DATA.clear(); showLogin(); }
+  if (out.status === 404 && path === '/boot') throw new Error('Apps Script has old code. Paste the new Code.gs and deploy a New version.');
   if (out.status !== 200) throw new Error(out.error || 'Something went wrong');
+  return out;
+}
+async function api(url, body) {
+  if (body === undefined) {
+    if (DATA.has(url)) return DATA.get(url);
+    const gen = GEN, { data } = await send(url);
+    if (gen === GEN && !url.startsWith('/file/')) DATA.set(url, data);
+    return data;
+  }
+  GEN++;
+  const out = await send(url, body);
+  GEN++; DATA.clear();
+  if (out.boot) absorb(out.boot);
   return out.data;
 }
+// Get the latest data behind the screen and redraw only if something changed
+let refreshing = false;
+async function refresh(force) {
+  if (refreshing || !TOKEN || !ME || (!force && Date.now() - LOADED < 30000)) return;
+  refreshing = true;
+  const gen = GEN;
+  try {
+    const { data } = await send('/boot', undefined, !force);
+    if (gen === GEN) {
+      const same = Object.entries(data.data).every(([path, v]) => JSON.stringify(v) === JSON.stringify([...DATA].find(([k]) => k.split('?')[0] === path)?.[1]))
+        && JSON.stringify(data.me) === JSON.stringify(DATA.get('/me'));
+      absorb(data);
+      const typing = /INPUT|SELECT|TEXTAREA/.test(document.activeElement?.tagName);
+      if (!same && !$('#dlg').open && !typing) await render();
+    }
+  } catch (e) { if (force) toast(e.message); }
+  refreshing = false;
+}
+setInterval(() => document.visibilityState === 'visible' && refresh(), 60000);
+document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && refresh());
 
 // Photos and audio are private in Drive, so they are fetched with the login and shown from memory
 const FILES = new Map();
-function fileUrl(name) {
-  if (!FILES.has(name)) FILES.set(name, api('/file/' + name).then(d => d.url).catch(e => { FILES.delete(name); throw e; }));
+async function loadFile(name, keep) {
+  const box = keep && window.caches ? await caches.open('vs-files').catch(() => null) : null;
+  const hit = await box?.match('/kept/' + name);
+  if (hit) return hit.text();
+  const { url } = (await send('/file/' + name, undefined, true)).data;
+  box?.put('/kept/' + name, new Response(url)).catch(() => {});
+  return url;
+}
+function fileUrl(name, keep) {
+  if (!FILES.has(name)) FILES.set(name, loadFile(name, keep).catch(e => { FILES.delete(name); throw e; }));
   return FILES.get(name);
 }
-new MutationObserver(() => $$('img[data-f]:not([data-done])').forEach(img => { img.dataset.done = 1; fileUrl(img.dataset.f).then(u => img.src = u).catch(() => {}); }))
+new MutationObserver(() => $$('img[data-f]:not([data-done])').forEach(img => { img.dataset.done = 1; fileUrl(img.dataset.f, img.classList.contains('thumb')).then(u => img.src = u).catch(() => {}); }))
   .observe(document.documentElement, { childList: true, subtree: true });
 document.addEventListener('click', async e => {
   const view = e.target.closest('[data-view]'), sound = e.target.closest('[data-sound]');
@@ -95,12 +152,12 @@ const qtyRows = (list, info) => list.map(p => html`<div class="qty">${thumb(p.im
 const readQty = f => $$('[data-pid]', f).filter(i => Number(i.value)).map(i => ({ product_id: Number(i.dataset.pid), qty: Number(i.value) }));
 
 // Photos are shrunk on the phone before upload to save mobile data
-function photo(file) {
+function photo(file, max = 1280) {
   return new Promise((ok, no) => {
     if (!file) return ok(null);
     const img = new Image(), url = URL.createObjectURL(file);
     img.onload = () => {
-      const k = Math.min(1, 1400 / Math.max(img.width, img.height)), c = document.createElement('canvas');
+      const k = Math.min(1, max / Math.max(img.width, img.height)), c = document.createElement('canvas');
       c.width = img.width * k; c.height = img.height * k;
       c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
       URL.revokeObjectURL(url); ok(c.toDataURL('image/jpeg', 0.8));
@@ -138,10 +195,11 @@ function changePassword() {
   form('Change password', html`${field('Old password', 'old', 'type="password" required autocomplete="current-password"')}${field('New password (6 or more)', 'password', 'type="password" required minlength="6" autocomplete="new-password"')}`, v => api('/password', v));
 }
 function shell(tabs, content) {
-  $('#app').innerHTML = html`<header><b>${ME.business}</b><span><button data-pass>${ME.name}</button> <button data-out>Logout</button></span></header>
+  $('#app').innerHTML = html`<header><b>${ME.business}</b><span><button data-fresh aria-label="Refresh">⟳</button> <button data-pass>${ME.name}</button> <button data-out>Logout</button></span></header>
     ${tabs.length > 1 && html`<nav>${tabs.map(([k, t]) => html`<button data-tab="${k}" class="${k === TAB ? 'on' : ''}">${t}</button>`)}</nav>`}<main>${content}</main>`;
-  on($('#app'), '[data-tab]', async b => { TAB = b.dataset.tab; await render(); scrollTo(0, 0); });
-  on($('#app'), '[data-out]', async () => { await api('/logout', {}); setToken(null); FILES.clear(); ME = null; showLogin(); });
+  on($('#app'), '[data-tab]', async b => { TAB = b.dataset.tab; await render(); scrollTo(0, 0); refresh(); });
+  on($('#app'), '[data-fresh]', () => refresh(true));
+  on($('#app'), '[data-out]', async () => { await api('/logout', {}); setToken(null); FILES.clear(); DATA.clear(); ME = null; window.caches?.delete('vs-files'); showLogin(); });
   on($('#app'), '[data-pass]', changePassword);
 }
 
@@ -154,17 +212,35 @@ function showLogin() {
   $('.login').onsubmit = async e => {
     e.preventDefault();
     const btn = $('button', e.target); btn.disabled = true;
-    try { setToken((await api('/login', values(e.target))).token); await start(); } catch (err) { toast(err.message); btn.disabled = false; }
+    btn.textContent = 'Please wait…';
+    try {
+      const user = await api('/login', values(e.target)), boot = user && DATA.get('/me');
+      setToken(user.token); TAB = null;
+      if (!boot) DATA.clear();
+      await render();
+    } catch (err) { toast(err.message); btn.disabled = false; btn.textContent = 'Login'; }
   };
 }
 async function render() {
-  ME = await api('/me');
+  if (!DATA.has('/me')) {
+    const gen = GEN, { data } = await send('/boot');
+    if (gen === GEN) absorb(data);
+  }
+  ME = DATA.get('/me') || ME;
   document.title = ME.business;
-  try { await (ME.role === 'admin' ? adminView() : driverView()); } catch (e) { toast(e.message); }
+  await (ME.role === 'admin' ? adminView() : driverView());
+}
+// Never leave a blank or stuck screen: show what went wrong
+function showError(e) {
+  if (!TOKEN) return;
+  $('#app').innerHTML = html`<main><div class="card"><h1>Could not open</h1><p>${e.message}</p><button class="pri" data-retry>Try again</button> <button data-out>Logout</button></div></main>`;
+  on($('#app'), '[data-retry]', () => start());
+  on($('#app'), '[data-out]', async () => { setToken(null); DATA.clear(); showLogin(); });
 }
 async function start() {
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
   TAB = null;
   if (!TOKEN) return showLogin();
-  try { await render(); } catch (e) { showLogin(); toast(e.message); }
+  $('#app').innerHTML = '<main><div class="card">Loading…</div></main>';
+  try { await render(); } catch (e) { showError(e); }
 }

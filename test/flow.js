@@ -81,5 +81,10 @@ const img = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJA
   await call(admin, '/admin/stock/paste', { mode: 'add', rows: [rows[2], rows[2]] }, 400);
   assert.deepStrictEqual(await count(), [350, 40, 200]);                    // nothing half saved
   for (const x of await call(admin, '/admin/products')) assert.strictEqual(x.warehouse + x.vehicles + x.waiting + x.sold + x.damaged, x.purchased + x.corrected);
+  const boot = await call(admin, '/boot');                                 // cached read matches the sheet
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(boot.data['/admin/products'])), await call(admin, '/admin/products'));
+  const raw = JSON.parse(google.post(JSON.stringify({ path: '/admin/settings', method: 'POST', body: { business: 'Test Co' }, boot: true, token: admin.t })));
+  assert.strictEqual(raw.boot.me.business, 'Test Co');
+  assert.strictEqual((await call(admin, '/me')).business, 'Test Co');          // old copy is not reused after a save
   console.log(`ALL CHECKS PASSED (${n} requests)`);
 })().catch(e => { console.error(e); process.exitCode = 1; });

@@ -541,3 +541,14 @@ function resetAdminPassword() {
   commit();
   console.log('NEW ADMIN PASSWORD: ' + p);
 }
+
+// Choose your own admin password: type it between the quotes, Save, Run, then remove it and Save again.
+function setMyPassword() {
+  var myPassword = '';   // 6 or more characters
+  CACHE = {}; NEW_FILES = [];
+  var admin = all('users', function (u) { return u.role === 'admin'; })[0];
+  update('users', admin, { pass: newPass(myPassword) });
+  CacheService.getScriptCache().remove('fail:admin');
+  commit();
+  console.log('Password changed');
+}

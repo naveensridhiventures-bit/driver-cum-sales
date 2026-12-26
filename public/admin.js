@@ -43,7 +43,7 @@ async function stock() {
     ${field('Category', 'category', 'required list="cats"', p.category)}<datalist id="cats">${[...new Set(products.map(x => x.category))].map(c => html`<option value="${c}">`)}</datalist>
     ${select('Counted in', 'unit', [['case', 'case'], ['packet', 'packet'], ['piece', 'piece'], ['bottle', 'bottle']], p.unit)}
     ${field('Price in ₹ for one case / packet', 'price', 'type="number" min="0" step="0.01" required', p.price ? p.price / 100 : '')}
-    ${p.image && html`<img class="photo" src="/files/${p.image}" alt="">`}<label>Product image<input type="file" accept="image/*" data-img></label>
+    ${p.image && html`<img class="photo" data-f="${p.image}" alt="">`}<label>Product image<input type="file" accept="image/*" data-img></label>
     <label><input type="checkbox" data-active ${p.active === 0 ? '' : new Safe('checked')}>Selling now</label>`,
     async (v, f) => api('/admin/products' + (p.id ? '/' + p.id : ''), { ...v, active: $('[data-active]', f).checked, image: await photo($('[data-img]', f).files[0]) }));
   act('[data-new]', () => edit({}));
@@ -114,9 +114,13 @@ const visitCard = (x, admin) => html`<div class="card"><div class="row"><b>${x.s
 
 async function sales() {
   const list = await api(`/admin/visits?from=${FROM}&to=${TO}`);
-  page(html`<div class="row"><h1>Sales & visits</h1><a class="btn" href="/api/admin/sales.csv?from=${FROM}&to=${TO}">Download Excel (CSV)</a></div>${dates()}
+  page(html`<div class="row"><h1>Sales & visits</h1><button data-csv>Download Excel (CSV)</button></div>${dates()}
   ${list.length ? list.map(x => visitCard(x, true)) : html`<div class="card mut">No visits in these dates</div>`}`);
   wireDates();
+  act('[data-csv]', async () => {
+    const { csv } = await api(`/admin/sales.csv?from=${FROM}&to=${TO}`), link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob(['\ufeff' + csv], { type: 'text/csv' })); link.download = `sales ${FROM} to ${TO}.csv`; link.click();
+  });
   act('[data-void]', b => form('Cancel this sale', html`<p class="mut">Stock goes back to the vehicle and the money is removed from the accounts.</p>${field('Reason', 'reason', 'required')}`, v => api(`/admin/visits/${b.dataset.void}/cancel`, v), null, 'Cancel sale'));
 }
 

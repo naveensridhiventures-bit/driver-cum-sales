@@ -1,20 +1,18 @@
 // End-to-end check of stock and money rules. Run:  node test/flow.js
-const { spawn } = require('node:child_process'), fs = require('node:fs'), os = require('node:os'), path = require('node:path'), assert = require('node:assert');
-const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vs-')), PORT = 3999;
-const srv = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], { env: { ...process.env, DATA_DIR: dir, PORT, ADMIN_PASSWORD: 'admin123' } });
+const assert = require('node:assert'), google = require('./fake-google')();
+const password = google.logs[0].split('PASSWORD: ')[1];
 let n = 0;
 async function call(who, url, body, status = 200) {
-  const r = await fetch(`http://localhost:${PORT}/api${url}`, body ? { method: 'POST', headers: { 'Content-Type': 'application/json', cookie: who.c || '' }, body: JSON.stringify(body) } : { headers: { cookie: who.c || '' } });
-  const data = await r.json(); n++;
-  assert.strictEqual(r.status, status, `${url} -> ${r.status} ${data.error}`);
-  if (url === '/login') who.c = r.headers.get('set-cookie')?.split(';')[0];
-  return data;
+  const [p, qs] = url.split('?');
+  const out = JSON.parse(google.post(JSON.stringify({ path: p, method: body ? 'POST' : 'GET', body, q: Object.fromEntries(new URLSearchParams(qs)), token: who.t }))); n++;
+  assert.strictEqual(out.status, status, `${url} -> ${out.status} ${out.error}`);
+  if (url === '/login') who.t = out.data.token;
+  return out.data;
 }
 const img = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 (async () => {
-  await new Promise(ok => srv.stdout.on('data', d => String(d).includes('running') && ok()));
   const admin = {}, drv = {};
-  await call(admin, '/login', { login: 'admin', password: 'admin123' });
+  await call(admin, '/login', { login: 'admin', password });
   const p = (await call(admin, '/admin/products'))[0];
   await call(admin, '/admin/products/' + p.id, { name: 'Water case', category: 'Water', unit: 'case', price: 10, image: img });
   await call(admin, '/admin/stock', { type: 'purchase', place: 'warehouse', items: [{ product_id: p.id, qty: 100 }] });
@@ -64,6 +62,13 @@ const img = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJA
   await call(admin, '/admin/dashboard'); await call(admin, '/admin/history'); await call(admin, '/admin/loads'); await call(admin, '/admin/returns'); await call(drv, '/driver/home');
   await call({}, '/admin/dashboard', null, 401);
   const doc = (await call(admin, '/admin/drivers'))[0].aadhaar;
-  assert.strictEqual((await fetch(`http://localhost:${PORT}/files/${doc}`)).status, 404); // Aadhaar not public
+  await call({}, '/file/' + doc, null, 401);                              // Aadhaar not public
+  assert.ok((await call(admin, '/file/' + doc)).url.startsWith('data:image/png'));
+  const before = google.files.size;                                        // a failed save leaves nothing behind
+  await call(drv, '/driver/visits', { ...visit, uid: 'a3', items: [{ product_id: p.id, qty: 999 }] }, 400);
+  assert.strictEqual(google.files.size, before);
+  await call(admin, '/admin/shops', { name: '=1+1', phone: '0987654321' });  // stays text in the sheet
+  assert.deepStrictEqual((await call(admin, '/admin/shops')).map(x => [x.name, x.phone]).find(x => x[0] === '=1+1'), ['=1+1', '0987654321']);
+  assert.ok((await call(admin, '/admin/sales.csv')).csv.includes('Kumar Stores'));
   console.log(`ALL CHECKS PASSED (${n} requests)`);
-})().catch(e => { console.error(e); process.exitCode = 1; }).finally(() => { srv.kill(); fs.rmSync(dir, { recursive: true, force: true }); });
+})().catch(e => { console.error(e); process.exitCode = 1; });

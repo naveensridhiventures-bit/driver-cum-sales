@@ -6,9 +6,9 @@ class Safe { constructor(s) { this.s = s; } toString() { return this.s; } }
 const esc = v => v instanceof Safe ? v.s : Array.isArray(v) ? v.map(esc).join('') : v === null || v === undefined || v === false ? '' : String(v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const html = (s, ...v) => new Safe(s.reduce((a, p, i) => a + p + (i < v.length ? esc(v[i]) : ''), ''));
 const rs = p => '₹' + (p / 100).toLocaleString('en-IN', { maximumFractionDigits: 2 });
-const thumb = f => f ? html`<img class="thumb" src="/files/${f}" alt="">` : html`<span class="thumb"></span>`;
-const link = (f, label) => f && html`<a href="/files/${f}" target="_blank">${label}</a>`;
-const audio = f => f && html`<div><audio controls preload="none" src="/files/${f}"></audio></div>`;
+const thumb = f => f ? html`<img class="thumb" data-f="${f}" alt="">` : html`<span class="thumb"></span>`;
+const link = (f, label) => f && html`<button type="button" data-view="${f}">${label}</button>`;
+const audio = f => f && html`<div><button type="button" data-sound="${f}">▶ Play audio</button></div>`;
 const map = x => x.lat != null && html`<a href="https://www.google.com/maps?q=${x.lat},${x.lng}" target="_blank" rel="noopener">Map</a>`;
 const itemText = list => list.map(i => `${i.name} × ${i.qty}`).join(', ');
 const statusTag = s => html`<span class="tag ${{ approved: 'green', confirmed: 'green', accepted: 'green', pending: 'amber', new: 'amber', rejected: 'red', blocked: 'red' }[s]}">${s}</span>`;
@@ -21,15 +21,44 @@ function toast(msg) {
   t.textContent = msg; t.style.display = 'block';
   clearTimeout(t.timer); t.timer = setTimeout(() => t.style.display = 'none', 4500);
 }
+let TOKEN = null;
+try { TOKEN = localStorage.getItem('vs_token'); } catch {}
+function setToken(t) { TOKEN = t; try { t ? localStorage.setItem('vs_token', t) : localStorage.removeItem('vs_token'); } catch {} }
+
+// All requests go to the Google Apps Script web app. "text/plain" avoids a browser pre-check that Apps Script cannot answer.
 async function api(url, body) {
-  let res;
-  try { res = await fetch('/api' + url, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); }
-  catch { throw new Error('No network. Your entry is still here, try again.'); }
-  const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && url !== '/login') { showLogin(); }
-  if (!res.ok) throw new Error(data.error || 'Something went wrong');
-  return data;
+  if (!API_URL.startsWith('http')) throw new Error('Backend link is missing. Put your Apps Script URL in public/config.js');
+  const [path, query] = url.split('?');
+  let out;
+  try {
+    const res = await fetch(API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ path, method: body === undefined ? 'GET' : 'POST', body, q: Object.fromEntries(new URLSearchParams(query)), token: TOKEN }) });
+    out = await res.json();
+  } catch { throw new Error('Cannot reach the server. Check the network and try again.'); }
+  if (out.status === 401 && path !== '/login') { setToken(null); showLogin(); }
+  if (out.status !== 200) throw new Error(out.error || 'Something went wrong');
+  return out.data;
 }
+
+// Photos and audio are private in Drive, so they are fetched with the login and shown from memory
+const FILES = new Map();
+function fileUrl(name) {
+  if (!FILES.has(name)) FILES.set(name, api('/file/' + name).then(d => d.url).catch(e => { FILES.delete(name); throw e; }));
+  return FILES.get(name);
+}
+new MutationObserver(() => $$('img[data-f]:not([data-done])').forEach(img => { img.dataset.done = 1; fileUrl(img.dataset.f).then(u => img.src = u).catch(() => {}); }))
+  .observe(document.documentElement, { childList: true, subtree: true });
+document.addEventListener('click', async e => {
+  const view = e.target.closest('[data-view]'), sound = e.target.closest('[data-sound]');
+  try {
+    if (view) form('Photo', html`<img class="photo" data-f="${view.dataset.view}" alt="Loading photo">`, null);
+    if (sound) {
+      sound.disabled = true;
+      const a = new Audio(await fileUrl(sound.dataset.sound));
+      a.controls = a.autoplay = true; sound.replaceWith(a);
+    }
+  } catch (err) { if (sound) sound.disabled = false; toast(err.message); }
+});
 function on(el, sel, fn) {
   $$(sel, el).forEach(b => b.onclick = async e => {
     e.preventDefault(); if (b.disabled) return; b.disabled = true;
@@ -112,7 +141,7 @@ function shell(tabs, content) {
   $('#app').innerHTML = html`<header><b>${ME.business}</b><span><button data-pass>${ME.name}</button> <button data-out>Logout</button></span></header>
     ${tabs.length > 1 && html`<nav>${tabs.map(([k, t]) => html`<button data-tab="${k}" class="${k === TAB ? 'on' : ''}">${t}</button>`)}</nav>`}<main>${content}</main>`;
   on($('#app'), '[data-tab]', async b => { TAB = b.dataset.tab; await render(); scrollTo(0, 0); });
-  on($('#app'), '[data-out]', async () => { await api('/logout', {}); ME = null; showLogin(); });
+  on($('#app'), '[data-out]', async () => { await api('/logout', {}); setToken(null); FILES.clear(); ME = null; showLogin(); });
   on($('#app'), '[data-pass]', changePassword);
 }
 
@@ -124,7 +153,8 @@ function showLogin() {
     <button class="pri wide">Login</button></form>`;
   $('.login').onsubmit = async e => {
     e.preventDefault();
-    try { await api('/login', values(e.target)); await start(); } catch (err) { toast(err.message); }
+    const btn = $('button', e.target); btn.disabled = true;
+    try { setToken((await api('/login', values(e.target))).token); await start(); } catch (err) { toast(err.message); btn.disabled = false; }
   };
 }
 async function render() {
@@ -135,5 +165,6 @@ async function render() {
 async function start() {
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
   TAB = null;
-  try { await render(); } catch { showLogin(); }
+  if (!TOKEN) return showLogin();
+  try { await render(); } catch (e) { showLogin(); toast(e.message); }
 }

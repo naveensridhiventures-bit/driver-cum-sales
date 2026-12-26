@@ -70,5 +70,16 @@ const img = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJA
   await call(admin, '/admin/shops', { name: '=1+1', phone: '0987654321' });  // stays text in the sheet
   assert.deepStrictEqual((await call(admin, '/admin/shops')).map(x => [x.name, x.phone]).find(x => x[0] === '=1+1'), ['=1+1', '0987654321']);
   assert.ok((await call(admin, '/admin/sales.csv')).csv.includes('Kumar Stores'));
+  const rows = [{ name: 'Mango', category: 'Juice', qty: 175 }, { name: 'Pine Apple', category: 'Juice', qty: 50 }, { name: 'Pine Apple', category: 'Soda', qty: 200 }];
+  const count = async () => (await call(admin, '/admin/products')).filter(x => x.category === 'Juice' || x.category === 'Soda').map(x => x.warehouse);
+  await call(admin, '/admin/stock/paste', { mode: 'set', rows, removeSamples: true });
+  await call(admin, '/admin/stock/paste', { mode: 'set', rows });           // pasting twice does not double
+  assert.deepStrictEqual(await count(), [175, 50, 200]);
+  await call(admin, '/admin/stock/paste', { mode: 'add', rows: [rows[0]] });
+  await call(admin, '/admin/stock/paste', { mode: 'set', rows: [{ ...rows[1], qty: 40 }] });
+  assert.deepStrictEqual(await count(), [350, 40, 200]);
+  await call(admin, '/admin/stock/paste', { mode: 'add', rows: [rows[2], rows[2]] }, 400);
+  assert.deepStrictEqual(await count(), [350, 40, 200]);                    // nothing half saved
+  for (const x of await call(admin, '/admin/products')) assert.strictEqual(x.warehouse + x.vehicles + x.waiting + x.sold + x.damaged, x.purchased + x.corrected);
   console.log(`ALL CHECKS PASSED (${n} requests)`);
 })().catch(e => { console.error(e); process.exitCode = 1; });

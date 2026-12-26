@@ -63,6 +63,9 @@ function cells(name, row) { return TABLES[name].map(function (c) { var v = row[c
 function commit() {
   Object.keys(CACHE).forEach(function (name) {
     var t = CACHE[name], n = TABLES[name].length, toCells = function (r) { return cells(name, r); };
+    // a new sheet has only 1000 rows, so add more before writing past the end
+    var short = (t.rewrite ? t.rows.length + 1 : t.sheet.getLastRow() + t.added.length) - t.sheet.getMaxRows();
+    if (short > 0) t.sheet.insertRowsAfter(t.sheet.getMaxRows(), short + 500);
     if (t.rewrite) {
       var last = t.sheet.getLastRow();
       if (last > 1) t.sheet.getRange(2, 1, last - 1, n).clearContent();
@@ -70,9 +73,6 @@ function commit() {
       return;
     }
     t.changed.forEach(function (r) { t.sheet.getRange(r._row, 1, 1, n).setValues([toCells(r)]); });
-    // a new sheet has only 1000 rows, so add more before writing past the end
-    var short = t.sheet.getLastRow() + t.added.length - t.sheet.getMaxRows();
-    if (short > 0) t.sheet.insertRowsAfter(t.sheet.getMaxRows(), short + 500);
     if (t.added.length) t.sheet.getRange(t.sheet.getLastRow() + 1, 1, t.added.length, n).setValues(t.added.map(toCells));
   });
   SpreadsheetApp.flush();
@@ -338,6 +338,30 @@ route('POST', '/admin/stock', 'admin', function (c) {
   must(b.type !== 'purchase' || acct === 'warehouse', 'New stock can only come into the warehouse');
   var note = b.type === 'purchase' ? text(b.note) || 'New stock' : need(b.note, 'Reason');
   list.forEach(function (i) { move(i.product_id, i.qty, ways[b.type][0], ways[b.type][1], note, c.user.id); });
+});
+// Bulk entry from the "Paste stock list" box. All rows are saved together, or none.
+function key(s) { return String(s).toLowerCase().replace(/[^a-z0-9]/g, ''); }
+route('POST', '/admin/stock/paste', 'admin', function (c) {
+  var b = c.body, set = b.mode !== 'add', seen = {};
+  must(Array.isArray(b.rows) && b.rows.length && b.rows.length <= 200, 'Nothing to save');
+  if (b.removeSamples) remove('products', function (p) {
+    return /^(Raindrops|Goli Soda) Flavour \d+/.test(p.name) && !all('moves', function (m) { return m.product_id === p.id; }).length;
+  });
+  b.rows.forEach(function (row) {
+    var name = need(row.name, 'Product name'), category = text(row.category) || 'Other', qty = Number(row.qty);
+    must(Number.isInteger(qty) && qty >= 0 && qty <= 100000, 'Wrong count for ' + name);
+    var same = all('products', function (p) { return key(p.name) === key(name); });
+    var p = same.filter(function (x) { return key(x.category) === key(category); })[0] || (category === 'Other' && same.length === 1 ? same[0] : null)
+      || insert('products', { name: name, category: category, unit: row.unit === 'packet' ? 'packet' : 'case', price: 0, active: 1 });
+    must(!seen[p.id], name + ' is in the list twice');
+    seen[p.id] = true;
+    var have = bal('warehouse', p.id), used = all('moves', function (m) { return m.product_id === p.id; }).length;
+    if (!set) { if (qty) move(p.id, qty, 'supplier', 'warehouse', 'Pasted: new stock', c.user.id); }
+    else if (!used) { if (qty) move(p.id, qty, 'supplier', 'warehouse', 'Pasted: opening stock', c.user.id); }
+    else if (qty > have) move(p.id, qty - have, 'adjust', 'warehouse', 'Pasted: count correction', c.user.id);
+    else if (qty < have) move(p.id, have - qty, 'warehouse', 'adjust', 'Pasted: count correction', c.user.id);
+  });
+  return { saved: b.rows.length };
 });
 route('GET', '/admin/history', 'admin', function () {
   var nice = function (a) { return a.indexOf('vehicle:') === 0 ? nameOf('vehicles', a.slice(8)) : a.indexOf('load:') === 0 ? 'waiting for driver' : a.indexOf('return:') === 0 ? 'return waiting' : a; };

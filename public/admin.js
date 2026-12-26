@@ -31,7 +31,7 @@ async function home() {
 
 async function stock() {
   const products = await api('/admin/products'), vehicleList = await api('/admin/vehicles');
-  page(html`<div class="row"><h1>Products & stock</h1><span><button data-new>+ Product</button> <button class="pri" data-move>Add / less stock</button> <button data-history>History</button></span></div>
+  page(html`<div class="row"><h1>Products & stock</h1><span><button data-paste>📋 Paste stock list</button> <button data-new>+ Product</button> <button class="pri" data-move>Add / less stock</button> <button data-history>History</button></span></div>
   ${table(['Product', '#Price', '#Warehouse', '#In vehicles', '#Waiting', '#Sold', '#Damaged', 'Check', ''], products.map(p => {
     const have = p.warehouse + p.vehicles + p.waiting + p.sold + p.damaged, should = p.purchased + p.corrected;
     return html`<tr><td><div class="row" style="justify-content:flex-start;flex-wrap:nowrap">${thumb(p.image)}<div>${p.name}<div class="mut">${p.category} · per ${p.unit}${!p.active && ' · stopped'}</div></div></div></td>
@@ -46,6 +46,7 @@ async function stock() {
     ${p.image && html`<img class="photo" data-f="${p.image}" alt="">`}<label>Product image<input type="file" accept="image/*" data-img></label>
     <label><input type="checkbox" data-active ${p.active === 0 ? '' : new Safe('checked')}>Selling now</label>`,
     async (v, f) => api('/admin/products' + (p.id ? '/' + p.id : ''), { ...v, active: $('[data-active]', f).checked, image: await photo($('[data-img]', f).files[0]) }));
+  act('[data-paste]', () => pasteForm(products));
   act('[data-new]', () => edit({}));
   act('[data-edit]', b => edit(products.find(p => p.id == b.dataset.edit)));
   act('[data-move]', () => {
@@ -59,6 +60,49 @@ async function stock() {
     const h = await api('/admin/history');
     form('Stock history (latest 300)', html`${table(['When', 'Product', '#Qty', 'From → To', 'Note'], h.map(m => html`<tr><td>${m.at.slice(5, 16)}</td><td>${m.name}</td><td class="n">${m.qty}</td><td>${m.src} → ${m.dst}</td><td>${m.note}<div class="mut">${m.by_name}</div></td></tr>`))}`);
   });
+}
+
+// Reads lines like "Mango 175". A line without a number is a heading (Juice, Soda...). "Total 950" lines are only checked.
+function parseStock(input) {
+  const rows = [], checks = [], bad = [];
+  let category = 'Other', sum = 0;
+  for (const line of input.split('\n').map(l => l.trim()).filter(Boolean)) {
+    const totalLine = /^total\D*([\d,]+)/i.exec(line);
+    if (totalLine) { checks.push({ category, said: Number(totalLine[1].replace(/,/g, '')), got: sum }); continue; }
+    const m = /^(.*?[^\d\s:=-])[\s:=-]+(\d+)\s*(cases?|packets?|pkts?)?\.?$/i.exec(line);
+    if (m) {
+      const qty = Number(m[2]); sum += qty;
+      rows.push({ name: m[1].trim(), category, qty, unit: /packet|pkt/i.test(m[3] || '') || /batter/i.test(category + m[1]) ? 'packet' : 'case' });
+    } else if (/\d/.test(line)) bad.push(line);
+    else { category = line.replace(/[:\-]+$/, '').trim(); sum = 0; }
+  }
+  return { rows, checks, bad };
+}
+
+function pasteForm(products) {
+  const same = (a, b) => a.toLowerCase().replace(/[^a-z0-9]/g, '') === b.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const match = r => { const n = products.filter(p => same(p.name, r.name)); return n.find(p => same(p.category, r.category)) || (r.category === 'Other' && n.length === 1 ? n[0] : null); };
+  const f = form('Paste stock list', html`<p class="mut">One product on each line: name, then count. Put a heading line such as Juice or Soda above each group.</p>
+    <label>Stock list<textarea name="list" rows="10" placeholder="Juice&#10;Mango 175&#10;Apple 50"></textarea></label>
+    ${select('What do these numbers mean?', 'mode', [['set', 'This is the stock in warehouse now'], ['add', 'New stock received, add to existing']])}
+    <label><input type="checkbox" data-samples checked>Remove unused sample products (Flavour 1, 2…)</label>
+    <div data-preview></div>`,
+    async (v, f) => {
+      const { rows, bad } = parseStock(v.list);
+      if (bad.length) throw new Error('Correct this line: ' + bad[0]);
+      if (!rows.length) throw new Error('Paste your list first');
+      await api('/admin/stock/paste', { mode: v.mode, rows, removeSamples: $('[data-samples]', f).checked });
+    }, null, 'Save stock');
+  const preview = () => {
+    const { rows, checks, bad } = parseStock(f.elements.list.value), add = f.elements.mode.value === 'add';
+    $('[data-preview]', f).innerHTML = !rows.length && !bad.length ? '' : html`
+      ${bad.map(l => html`<div class="total red">Cannot read: ${l}</div>`)}
+      ${checks.map(c => html`<div class="total ${c.said === c.got ? 'green' : 'red'}">${c.category}: your total ${c.said}, lines add to ${c.got}</div>`)}
+      <div class="total">${rows.length} products · ${rows.reduce((s, r) => s + r.qty, 0)} in total</div>
+      ${table(['Product', 'Group', '#Now', '#After'], rows.map(r => { const p = match(r), now = p ? p.warehouse : 0; return html`<tr><td>${r.name} ${!p && html`<span class="tag amber">new</span>`}</td><td>${r.category}</td><td class="n">${now}</td><td class="n"><b>${add ? now + r.qty : r.qty}</b> ${r.unit}</td></tr>`; }))}`.toString();
+  };
+  f.addEventListener('input', preview);
+  f.addEventListener('change', preview);
 }
 
 async function vehicles() {
